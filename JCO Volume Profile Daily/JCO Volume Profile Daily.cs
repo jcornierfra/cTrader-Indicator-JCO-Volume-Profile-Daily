@@ -1,18 +1,38 @@
-/*
---------------------------------------------------------------------------------------------------------------------------------
-                    JCO Volume Profile Daily
-
-Simplified daily-only volume profile indicator.
-Modes: Normal, Gradient, Buy_Sell
-Only the current day, aligned to server midnight or New York midnight.
-POC and Value Area are configurable via standard parameters.
-
-Based on Free Volume Profile v2.0 by srlcarlg.
-Volume calculation exported from FXcoder's VP 10.1.
-
-.NET 6.0+ is Required
---------------------------------------------------------------------------------------------------------------------------------
-*/
+// =====================================================
+// JCO Volume Profile Daily
+// =====================================================
+// Version: 1.1
+// Date: 2026-02-26
+// GitHub: https://github.com/jcornierfra/cTrader-Indicator-JCO-Volume-Profile-Daily
+//
+// Simplified daily volume profile indicator.
+// Modes: Normal, Gradient (default), Buy_Sell
+// Current day only — Server Midnight or New York Midnight (DST-aware).
+// POC, Value Area and Volume Zones configurable via parameters.
+//
+// Based on Free Volume Profile v2.0 by srlcarlg.
+//   - https://ctrader.com/products/277
+//   - https://github.com/srlcarlg/srl-ctrader-indicators
+// Volume calculation from FXcoder's VP 10.1 (MIT).
+//
+// Changelog:
+// v1.1 (2026-02-26)
+//   - Added Volume Zones: threshold-based high-volume areas
+//     with row extension and automatic merge when zones touch
+//   - Removed UpdateStrategy parameter (always Concurrent)
+//   - Removed Load Type parameter (always Async)
+//   - Moved Source Timeframe to main parameter group
+//
+// v1.0 (2026-02-26)
+//   - Initial release
+//   - Modes: Normal, Gradient, Buy_Sell
+//   - Day start: Server Midnight or New York Midnight
+//   - Histogram anchored to first visible chart bar
+//   - Dynamic display width: min(MaxBars, MaxWidthPercent% of visible)
+//   - Default mode: Gradient, default row height: 2 pips
+//   - POC and Value Area (standard Market Profile algorithm)
+//   - Concurrent background update via Task + locks
+// =====================================================
 
 using cAlgo.API;
 using cAlgo.API.Indicators;
@@ -57,18 +77,6 @@ namespace cAlgo
             _100,
         }
 
-        public enum UpdateStrategy_Data
-        {
-            Concurrent,
-            SameThread_MayFreeze,
-        }
-
-        public enum LoadBarsStrategy_Data
-        {
-            Sync,
-            Async,
-        }
-
         // ===== PARAMETERS =====
 
         [Parameter("Volume Mode:", DefaultValue = VolumeMode_Data.Gradient, Group = "==== JCO Volume Profile Daily ====")]
@@ -80,16 +88,8 @@ namespace cAlgo
         [Parameter("Row Height (pips):", DefaultValue = 2.0, MinValue = 0.2, Group = "==== JCO Volume Profile Daily ====")]
         public double RowHeightPips { get; set; }
 
-        // ==== Source ====
-
-        [Parameter("Source Timeframe:", DefaultValue = "Minute", Group = "==== Source ====")]
+        [Parameter("Source Timeframe:", DefaultValue = "Minute", Group = "==== JCO Volume Profile Daily ====")]
         public TimeFrame SourceTimeframe { get; set; }
-
-        [Parameter("Load Type:", DefaultValue = LoadBarsStrategy_Data.Async, Group = "==== Source ====")]
-        public LoadBarsStrategy_Data LoadBarsStrategy_Input { get; set; }
-
-        [Parameter("Update Strategy:", DefaultValue = UpdateStrategy_Data.Concurrent, Group = "==== Source ====")]
-        public UpdateStrategy_Data UpdateStrategy_Input { get; set; }
 
         // ==== Histogram ====
 
@@ -174,6 +174,23 @@ namespace cAlgo
         [Parameter("Thickness VA:", DefaultValue = 1, MinValue = 1, MaxValue = 5, Group = "==== Value Area ====")]
         public int ThicknessVA { get; set; }
 
+        // ==== Volume Zones ====
+
+        [Parameter("Show Volume Zones:", DefaultValue = true, Group = "==== Volume Zones ====")]
+        public bool ShowVolumeZones { get; set; }
+
+        [Parameter("Zone Threshold (% of max vol):", DefaultValue = 70, MinValue = 10, MaxValue = 100, Group = "==== Volume Zones ====")]
+        public int VolumeZoneThreshold { get; set; }
+
+        [Parameter("Zone Extension (rows):", DefaultValue = 0, MinValue = 0, MaxValue = 50, Group = "==== Volume Zones ====")]
+        public int ZoneExtendRows { get; set; }
+
+        [Parameter("Color Volume Zone:", DefaultValue = "#9370DB", Group = "==== Volume Zones ====")]
+        public Color ColorVolumeZone { get; set; }
+
+        [Parameter("Opacity Volume Zone:", DefaultValue = 30, MinValue = 5, MaxValue = 100, Group = "==== Volume Zones ====")]
+        public int OpacityVolumeZone { get; set; }
+
         // ===== PRIVATE FIELDS =====
 
         private const string NOTIFY_CAPTION = "JCO Volume Profile Daily";
@@ -215,6 +232,10 @@ namespace cAlgo
         private DateTime[] _barsTimeArray = Array.Empty<DateTime>();
         private int _liveStartIndex = 0;
         private List<double> _workerSegments = new();
+
+        // Volume zones cleanup tracking
+        private int _prevZoneCount = 0;
+        private string _lastZonePrefix = "";
 
         // Async loading
         private bool _startAsyncLoading = false;
@@ -286,10 +307,7 @@ namespace cAlgo
             }
             else
             {
-                if (UpdateStrategy_Input == UpdateStrategy_Data.SameThread_MayFreeze)
-                    LiveVP_Update(startIndex, index);
-                else
-                    LiveVP_Concurrent(startIndex, index);
+                LiveVP_Concurrent(startIndex, index);
 
                 if (!_isEndChart)
                 {
@@ -511,6 +529,10 @@ namespace cAlgo
             // Draw VA + POC
             if (VP_VolumesRank.Count > 0 && (ShowVA || ShowPOC))
                 Draw_VA_POC(iStart, x1_Start, x_displayEnd);
+
+            // Draw volume zones
+            if (VP_VolumesRank.Count > 0)
+                Draw_VolumeZones(x1_Start, Bars.OpenTimes[index], prefix);
         }
 
         // ===== VP BARS (volume calculation) =====
@@ -601,34 +623,6 @@ namespace cAlgo
             }
         }
 
-        // ===== LIVE UPDATE (same thread) =====
-
-        private void LiveVP_Update(int startIndex, int index)
-        {
-            double price = Bars.ClosePrices[index];
-            bool update = Math.Abs(price - _prevUpdatePrice) >= (rowHeight * 2) || _isUpdateVP;
-
-            if (update && index != startIndex)
-            {
-                for (int i = startIndex; i <= index; i++)
-                {
-                    if (i == startIndex)
-                    {
-                        VP_VolumesRank.Clear();
-                        VP_VolumesRank_Up.Clear();
-                        VP_VolumesRank_Down.Clear();
-                    }
-                    VolumeProfile(startIndex, i, i < index, false);
-                }
-            }
-            else if (index == startIndex)
-            {
-                VolumeProfile(startIndex, index);
-            }
-
-            _isUpdateVP = false;
-            _prevUpdatePrice = price;
-        }
 
         // ===== LIVE UPDATE (concurrent) =====
 
@@ -788,6 +782,91 @@ namespace cAlgo
             _cts?.Cancel();
         }
 
+        // ===== VOLUME ZONES DRAWING =====
+
+        private void Draw_VolumeZones(DateTime xLeft, DateTime xRight, string prefix)
+        {
+            // Reset cleanup counter when day changes (new prefix)
+            if (prefix != _lastZonePrefix)
+            {
+                _prevZoneCount = 0;
+                _lastZonePrefix = prefix;
+            }
+
+            // Remove zones from previous draw
+            for (int i = 0; i < _prevZoneCount; i++)
+                Chart.RemoveObject($"{prefix}_VZ_{i}");
+
+            if (!ShowVolumeZones || VP_VolumesRank.Count == 0)
+            {
+                _prevZoneCount = 0;
+                return;
+            }
+
+            double maxVol = VP_VolumesRank.Values.Max();
+            double threshold = maxVol * VolumeZoneThreshold / 100.0;
+            int alpha = (int)(2.55 * OpacityVolumeZone);
+            Color zoneColor = Color.FromArgb(alpha, ColorVolumeZone.R, ColorVolumeZone.G, ColorVolumeZone.B);
+
+            // 1. Collect raw zones (consecutive segments above threshold)
+            var rawZones = new List<(double bottom, double top)>();
+            bool inZone = false;
+            double zoneBottom = 0;
+            double zoneTop = 0;
+
+            for (int i = 0; i < Segments_VP.Count; i++)
+            {
+                double priceKey = Segments_VP[i];
+                bool above = VP_VolumesRank.ContainsKey(priceKey) && VP_VolumesRank[priceKey] >= threshold;
+
+                if (above && !inZone)
+                {
+                    zoneBottom = priceKey - rowHeight;
+                    zoneTop = priceKey;
+                    inZone = true;
+                }
+                else if (above && inZone)
+                {
+                    zoneTop = priceKey;
+                }
+                else if (!above && inZone)
+                {
+                    rawZones.Add((zoneBottom, zoneTop));
+                    inZone = false;
+                }
+            }
+            if (inZone)
+                rawZones.Add((zoneBottom, zoneTop));
+
+            // 2. Extend each zone by ZoneExtendRows rows above and below
+            if (ZoneExtendRows > 0)
+            {
+                double extend = ZoneExtendRows * rowHeight;
+                for (int i = 0; i < rawZones.Count; i++)
+                    rawZones[i] = (rawZones[i].bottom - extend, rawZones[i].top + extend);
+            }
+
+            // 3. Merge zones that touch or overlap (zones are already sorted bottom-up)
+            var merged = new List<(double bottom, double top)>();
+            foreach (var z in rawZones)
+            {
+                if (merged.Count == 0 || z.bottom > merged[^1].top)
+                    merged.Add(z);
+                else
+                    merged[^1] = (merged[^1].bottom, Math.Max(merged[^1].top, z.top));
+            }
+
+            // 4. Draw
+            int zoneIdx = 0;
+            foreach (var z in merged)
+            {
+                ChartRectangle r = Chart.DrawRectangle($"{prefix}_VZ_{zoneIdx++}", xLeft, z.bottom, xRight, z.top, zoneColor);
+                r.IsFilled = true;
+            }
+
+            _prevZoneCount = zoneIdx;
+        }
+
         // ===== VA + POC DRAWING =====
 
         private void Draw_VA_POC(int iStart, DateTime x1_Start, DateTime xBar)
@@ -921,32 +1000,12 @@ namespace cAlgo
         {
             DateTime todayStartUtc = GetTodayStartUtc();
 
-            if (LoadBarsStrategy_Input == LoadBarsStrategy_Data.Async)
-            {
-                if (Source_Bars.OpenTimes.FirstOrDefault() > todayStartUtc)
-                {
-                    _startAsyncLoading = false;
-                    _isLoadingComplete = false;
-                    _isAsyncLoading = true;
-                    Timer.Start(TimeSpan.FromSeconds(0.5));
-                }
-                return;
-            }
-
-            // Sync loading
             if (Source_Bars.OpenTimes.FirstOrDefault() > todayStartUtc)
             {
-                PopupNotification popup = Notifications.ShowPopup(NOTIFY_CAPTION,
-                    $"[{Symbol.Name}] Loading {SourceTimeframe.ShortName} bars...",
-                    PopupNotificationState.InProgress);
-
-                while (Source_Bars.OpenTimes.FirstOrDefault() > todayStartUtc)
-                {
-                    int loaded = Source_Bars.LoadMoreHistory();
-                    if (loaded == 0) break;
-                }
-
-                popup.Complete(PopupNotificationState.Success);
+                _startAsyncLoading = false;
+                _isLoadingComplete = false;
+                _isAsyncLoading = true;
+                Timer.Start(TimeSpan.FromSeconds(0.5));
             }
         }
 
