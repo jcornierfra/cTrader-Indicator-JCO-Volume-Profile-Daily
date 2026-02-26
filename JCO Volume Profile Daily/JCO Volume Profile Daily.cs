@@ -1,0 +1,1022 @@
+/*
+--------------------------------------------------------------------------------------------------------------------------------
+                    JCO Volume Profile Daily
+
+Simplified daily-only volume profile indicator.
+Modes: Normal, Gradient, Buy_Sell
+Only the current day, aligned to server midnight or New York midnight.
+POC and Value Area are configurable via standard parameters.
+
+Based on Free Volume Profile v2.0 by srlcarlg.
+Volume calculation exported from FXcoder's VP 10.1.
+
+.NET 6.0+ is Required
+--------------------------------------------------------------------------------------------------------------------------------
+*/
+
+using cAlgo.API;
+using cAlgo.API.Indicators;
+using System;
+using System.Linq;
+using System.Collections.Generic;
+using System.Threading;
+using System.Threading.Tasks;
+
+namespace cAlgo
+{
+    [Indicator(IsOverlay = true, TimeZone = TimeZones.UTC, AccessRights = AccessRights.None)]
+    public class JCOVolumeProfileDaily : Indicator
+    {
+        // ===== ENUMS =====
+
+        public enum VolumeMode_Data
+        {
+            Normal,
+            Gradient,
+            Buy_Sell,
+        }
+
+        public enum DayStartMode_Data
+        {
+            Server_Midnight,
+            New_York_Midnight,
+        }
+
+        public enum HistSide_Data
+        {
+            Left,
+            Right,
+        }
+
+        public enum HistWidth_Data
+        {
+            _15,
+            _30,
+            _50,
+            _70,
+            _100,
+        }
+
+        public enum UpdateStrategy_Data
+        {
+            Concurrent,
+            SameThread_MayFreeze,
+        }
+
+        public enum LoadBarsStrategy_Data
+        {
+            Sync,
+            Async,
+        }
+
+        // ===== PARAMETERS =====
+
+        [Parameter("Volume Mode:", DefaultValue = VolumeMode_Data.Gradient, Group = "==== JCO Volume Profile Daily ====")]
+        public VolumeMode_Data VolumeMode_Input { get; set; }
+
+        [Parameter("Day Start:", DefaultValue = DayStartMode_Data.Server_Midnight, Group = "==== JCO Volume Profile Daily ====")]
+        public DayStartMode_Data DayStartMode_Input { get; set; }
+
+        [Parameter("Row Height (pips):", DefaultValue = 2.0, MinValue = 0.2, Group = "==== JCO Volume Profile Daily ====")]
+        public double RowHeightPips { get; set; }
+
+        // ==== Source ====
+
+        [Parameter("Source Timeframe:", DefaultValue = "Minute", Group = "==== Source ====")]
+        public TimeFrame SourceTimeframe { get; set; }
+
+        [Parameter("Load Type:", DefaultValue = LoadBarsStrategy_Data.Async, Group = "==== Source ====")]
+        public LoadBarsStrategy_Data LoadBarsStrategy_Input { get; set; }
+
+        [Parameter("Update Strategy:", DefaultValue = UpdateStrategy_Data.Concurrent, Group = "==== Source ====")]
+        public UpdateStrategy_Data UpdateStrategy_Input { get; set; }
+
+        // ==== Histogram ====
+
+        [Parameter("Histogram Side:", DefaultValue = HistSide_Data.Left, Group = "==== Histogram ====")]
+        public HistSide_Data HistSide_Input { get; set; }
+
+        [Parameter("Histogram Width:", DefaultValue = HistWidth_Data._70, Group = "==== Histogram ====")]
+        public HistWidth_Data HistWidth_Input { get; set; }
+
+        [Parameter("Fill Histogram:", DefaultValue = true, Group = "==== Histogram ====")]
+        public bool FillHistogram { get; set; }
+
+        [Parameter("Display Max. Width (bars):", DefaultValue = 20, MinValue = 5, MaxValue = 500, Group = "==== Histogram ====")]
+        public int DisplayWidthBars { get; set; }
+
+        [Parameter("Display Max. Width (% visible):", DefaultValue = 20, MinValue = 5, MaxValue = 100, Group = "==== Histogram ====")]
+        public int MaxWidthPercent { get; set; }
+
+        [Parameter("Gradient Opacity:", DefaultValue = 60, MinValue = 5, MaxValue = 100, Group = "==== Histogram ====")]
+        public int OpacityHist { get; set; }
+
+        // ==== Colors Histogram ====
+
+        [Parameter("Normal Color:", DefaultValue = "#B287CEEB", Group = "==== Colors Histogram ====")]
+        public Color HistColor { get; set; }
+
+        [Parameter("Gradient Min. Vol:", DefaultValue = "RoyalBlue", Group = "==== Colors Histogram ====")]
+        public Color ColorGradient_Min { get; set; }
+
+        [Parameter("Gradient Max. Vol:", DefaultValue = "OrangeRed", Group = "==== Colors Histogram ====")]
+        public Color ColorGradient_Max { get; set; }
+
+        [Parameter("Color Buy:", DefaultValue = "#9900BFFF", Group = "==== Colors Histogram ====")]
+        public Color BuyColor { get; set; }
+
+        [Parameter("Color Sell:", DefaultValue = "#99DC143C", Group = "==== Colors Histogram ====")]
+        public Color SellColor { get; set; }
+
+        // ==== Point of Control ====
+
+        [Parameter("Show POC:", DefaultValue = true, Group = "==== Point of Control ====")]
+        public bool ShowPOC { get; set; }
+
+        [Parameter("Extend POC:", DefaultValue = false, Group = "==== Point of Control ====")]
+        public bool ExtendPOC { get; set; }
+
+        [Parameter("Color POC:", DefaultValue = "D0FFD700", Group = "==== Point of Control ====")]
+        public Color ColorPOC { get; set; }
+
+        [Parameter("LineStyle POC:", DefaultValue = LineStyle.Lines, Group = "==== Point of Control ====")]
+        public LineStyle LineStylePOC { get; set; }
+
+        [Parameter("Thickness POC:", DefaultValue = 1, MinValue = 1, MaxValue = 5, Group = "==== Point of Control ====")]
+        public int ThicknessPOC { get; set; }
+
+        // ==== Value Area ====
+
+        [Parameter("Show Value Area:", DefaultValue = true, Group = "==== Value Area ====")]
+        public bool ShowVA { get; set; }
+
+        [Parameter("VA Percent (%):", DefaultValue = 70, MinValue = 1, MaxValue = 100, Group = "==== Value Area ====")]
+        public int PercentVA { get; set; }
+
+        [Parameter("Extend VA:", DefaultValue = false, Group = "==== Value Area ====")]
+        public bool ExtendVA { get; set; }
+
+        [Parameter("Color VA Background:", DefaultValue = "#19F0F8FF", Group = "==== Value Area ====")]
+        public Color VAColor { get; set; }
+
+        [Parameter("Color VAH:", DefaultValue = "PowderBlue", Group = "==== Value Area ====")]
+        public Color ColorVAH { get; set; }
+
+        [Parameter("Color VAL:", DefaultValue = "PowderBlue", Group = "==== Value Area ====")]
+        public Color ColorVAL { get; set; }
+
+        [Parameter("Opacity VA:", DefaultValue = 10, MinValue = 5, MaxValue = 100, Group = "==== Value Area ====")]
+        public int OpacityVA { get; set; }
+
+        [Parameter("LineStyle VA:", DefaultValue = LineStyle.LinesDots, Group = "==== Value Area ====")]
+        public LineStyle LineStyleVA { get; set; }
+
+        [Parameter("Thickness VA:", DefaultValue = 1, MinValue = 1, MaxValue = 5, Group = "==== Value Area ====")]
+        public int ThicknessVA { get; set; }
+
+        // ===== PRIVATE FIELDS =====
+
+        private const string NOTIFY_CAPTION = "JCO Volume Profile Daily";
+
+        private TimeZoneInfo _nyTimeZone;
+        private Bars Source_Bars;
+        private double rowHeight;
+
+        // Price segments (rows)
+        private List<double> Segments_VP = new();
+        private double _todayHigh = double.MinValue;
+        private double _todayLow = double.MaxValue;
+        private double _todayOpen = 0;
+
+        // Volume dictionaries (main VP)
+        private Dictionary<double, double> VP_VolumesRank = new();
+        private Dictionary<double, double> VP_VolumesRank_Up = new();
+        private Dictionary<double, double> VP_VolumesRank_Down = new();
+
+        // State
+        private bool _isUpdateVP = false;
+        private bool _isEndChart = false;
+        private double _prevUpdatePrice = 0;
+        private int _clearIdx_MainVP = 0;
+        private bool _isPriceBased = false;
+
+        // Performance source index
+        private int _startIdx_Source = 0;
+        private int _lastIdx_Source = 0;
+
+        // Concurrent VP update
+        private CancellationTokenSource _cts;
+        private Task _mainVPTask;
+        private readonly object _lockMainVP = new();
+        private readonly object _lockSource = new();
+        private readonly object _lockBar = new();
+        private bool _liveVP_RunWorker = false;
+        private List<Bar> _barsSourceList = new();
+        private DateTime[] _barsTimeArray = Array.Empty<DateTime>();
+        private int _liveStartIndex = 0;
+        private List<double> _workerSegments = new();
+
+        // Async loading
+        private bool _startAsyncLoading = false;
+        private bool _isLoadingComplete = false;
+        private bool _isAsyncLoading = false;
+        private PopupNotification _asyncBarsPopup = null;
+
+        // ===== INITIALIZE =====
+
+        protected override void Initialize()
+        {
+            // New York timezone (handles DST automatically on Windows)
+            try { _nyTimeZone = TimeZoneInfo.FindSystemTimeZoneById("Eastern Standard Time"); }
+            catch
+            {
+                try { _nyTimeZone = TimeZoneInfo.FindSystemTimeZoneById("America/New_York"); }
+                catch { _nyTimeZone = null; }
+            }
+
+            rowHeight = Symbol.PipSize * RowHeightPips;
+
+            Source_Bars = MarketData.GetBars(SourceTimeframe);
+
+            // Track bar openings for live update
+            Bars.BarOpened += (_) =>
+            {
+                _isUpdateVP = true;
+                _prevUpdatePrice = _.Bars.LastBar.Close;
+            };
+
+            string tfStr = Chart.TimeFrame.ToString();
+            _isPriceBased = tfStr.Contains("Renko") || tfStr.Contains("Range") || tfStr.Contains("Tick");
+
+            DrawOnScreen("Calculating...");
+            DrawOnScreen2("Taking too long? Increase the Row Height (pips)");
+        }
+
+        // ===== CALCULATE =====
+
+        public override void Calculate(int index)
+        {
+            if (!IsLastBar)
+            {
+                DrawOnScreen("");
+                DrawOnScreen2("");
+            }
+
+            // Only process bars from today
+            DateTime todayStartUtc = GetTodayStartUtc();
+            if (Bars.OpenTimes[index] < todayStartUtc)
+                return;
+
+            // Find the bar index corresponding to today's start
+            int startIndex = Bars.OpenTimes.GetIndexByTime(todayStartUtc);
+
+            // Clean VP dicts at the first bar of the day
+            if (index == startIndex ||
+                (index - 1) == startIndex && _isPriceBased ||
+                (index - 1) == startIndex && (index - 1) != _clearIdx_MainVP)
+                CleanUp_MainVP(index, startIndex);
+
+            // Update today's high/low and rebuild price segments
+            CreateSegments(index, startIndex);
+
+            if (!IsLastBar)
+            {
+                VolumeProfile(startIndex, index);
+                _isUpdateVP = true;
+            }
+            else
+            {
+                if (UpdateStrategy_Input == UpdateStrategy_Data.SameThread_MayFreeze)
+                    LiveVP_Update(startIndex, index);
+                else
+                    LiveVP_Concurrent(startIndex, index);
+
+                if (!_isEndChart)
+                {
+                    LoadMoreHistory_IfNeeded();
+                    _isEndChart = true;
+                }
+            }
+        }
+
+        // ===== DAY START =====
+
+        private DateTime GetTodayStartUtc()
+        {
+            DateTime nowUtc = Server.Time;
+
+            if (DayStartMode_Input == DayStartMode_Data.Server_Midnight)
+                return nowUtc.Date; // UTC midnight
+
+            // New York midnight
+            if (_nyTimeZone == null)
+                return nowUtc.Date; // fallback to UTC
+
+            DateTime nowNy = TimeZoneInfo.ConvertTimeFromUtc(nowUtc, _nyTimeZone);
+            DateTime nyMidnight = nowNy.Date;
+            return TimeZoneInfo.ConvertTimeToUtc(nyMidnight, _nyTimeZone);
+        }
+
+        // ===== CLEANUP =====
+
+        private void CleanUp_MainVP(int index, int startIndex)
+        {
+            if (!IsLastBar)
+                _startIdx_Source = _lastIdx_Source;
+
+            VP_VolumesRank.Clear();
+            VP_VolumesRank_Up.Clear();
+            VP_VolumesRank_Down.Clear();
+
+            _clearIdx_MainVP = index == startIndex ? index : (index - 1);
+        }
+
+        // ===== SEGMENTS =====
+
+        private void CreateSegments(int index, int startIndex)
+        {
+            bool needRebuild = false;
+
+            if (index == startIndex)
+            {
+                _todayHigh = double.MinValue;
+                _todayLow = double.MaxValue;
+                _todayOpen = Bars.OpenPrices[index];
+                needRebuild = true;
+            }
+
+            if (Bars.HighPrices[index] > _todayHigh)
+            {
+                _todayHigh = Bars.HighPrices[index];
+                needRebuild = true;
+            }
+            if (Bars.LowPrices[index] < _todayLow)
+            {
+                _todayLow = Bars.LowPrices[index];
+                needRebuild = true;
+            }
+
+            if (!needRebuild) return;
+            if (_todayHigh == double.MinValue || _todayLow == double.MaxValue) return;
+
+            List<double> segs = new();
+            double prev = _todayOpen;
+            while (prev >= (_todayLow - rowHeight))
+            {
+                segs.Add(prev);
+                prev = Math.Abs(prev - rowHeight);
+            }
+            prev = _todayOpen;
+            while (prev <= (_todayHigh + rowHeight))
+            {
+                segs.Add(prev);
+                prev = Math.Abs(prev + rowHeight);
+            }
+            Segments_VP = segs.OrderBy(x => x).ToList();
+        }
+
+        // ===== VOLUME PROFILE (main) =====
+
+        private void VolumeProfile(int iStart, int index, bool isLoop = false, bool drawOnly = false)
+        {
+            if (!drawOnly)
+                VP_Bars(index);
+
+            if (Segments_VP.Count == 0 || isLoop)
+                return;
+
+            // X-axis boundaries — anchor to first visible bar (but not before day start)
+            int visibleStart = Math.Max(iStart, Chart.FirstVisibleBarIndex);
+            DateTime x1_Start = Bars.OpenTimes[visibleStart];
+
+            // Effective width: at least DisplayWidthBars, expanding up to MaxWidthPercent% of visible chart
+            int visibleBars = Chart.LastVisibleBarIndex - Chart.FirstVisibleBarIndex + 1;
+            int fromPercent = (int)(visibleBars * MaxWidthPercent / 100.0);
+            int effectiveWidth = Math.Min(DisplayWidthBars, fromPercent);
+
+            int displayEndIdx = visibleStart + effectiveWidth;
+            DateTime x_displayEnd;
+            if (displayEndIdx < Bars.Count)
+            {
+                x_displayEnd = Bars.OpenTimes[displayEndIdx];
+            }
+            else if (Bars.Count >= 2)
+            {
+                // Extrapolate beyond the last bar
+                TimeSpan barDur = Bars.OpenTimes[Bars.Count - 1] - Bars.OpenTimes[Bars.Count - 2];
+                x_displayEnd = Bars.OpenTimes[Bars.Count - 1]
+                    .AddTicks(barDur.Ticks * (displayEndIdx - Bars.Count + 1));
+            }
+            else
+            {
+                x_displayEnd = Bars.OpenTimes[index];
+            }
+
+            double maxLength = x_displayEnd.Subtract(x1_Start).TotalMilliseconds;
+            if (maxLength <= 0) return;
+
+            // Width ratios
+            double maxWidth = HistWidth_Input switch
+            {
+                HistWidth_Data._15 => 1.25,
+                HistWidth_Data._30 => 1.50,
+                HistWidth_Data._50 => 2.0,
+                _ => 3.0
+            };
+            double maxHalfWidth = HistWidth_Input switch
+            {
+                HistWidth_Data._15 => 1.12,
+                HistWidth_Data._30 => 1.25,
+                HistWidth_Data._50 => 1.40,
+                _ => 1.75
+            };
+
+            double proportion_VP = maxLength - (maxLength / maxWidth);
+            if (HistWidth_Input == HistWidth_Data._100)
+                proportion_VP = maxLength;
+
+            bool useGradient = VolumeMode_Input == VolumeMode_Data.Gradient;
+            bool isBuySell = VolumeMode_Input == VolumeMode_Data.Buy_Sell;
+            bool histRight = HistSide_Input == HistSide_Data.Right;
+            string prefix = $"{iStart}";
+
+            double maxNormal = !isBuySell && VP_VolumesRank.Any() ? VP_VolumesRank.Values.Max() : 0;
+            double buyMax = isBuySell && VP_VolumesRank_Up.Any() ? VP_VolumesRank_Up.Values.Max() : 0;
+            double sellMax = isBuySell && VP_VolumesRank_Down.Any() ? VP_VolumesRank_Down.Values.Max() : 0;
+            double maxSide = Math.Max(buyMax, sellMax);
+
+            for (int i = 0; i < Segments_VP.Count; i++)
+            {
+                double priceKey = Segments_VP[i];
+                if (!VP_VolumesRank.ContainsKey(priceKey)) continue;
+
+                double lowerY = priceKey - rowHeight;
+                double upperY = priceKey;
+
+                if (!isBuySell)
+                {
+                    // Normal or Gradient
+                    double vol = VP_VolumesRank[priceKey];
+                    if (maxNormal <= 0) continue;
+
+                    double dynLength = (vol * proportion_VP) / maxNormal;
+                    DateTime x2 = x1_Start.AddMilliseconds(dynLength);
+
+                    Color histColor = HistColor;
+                    if (useGradient)
+                    {
+                        double intensity = vol / maxNormal;
+                        int A = (int)(2.55 * OpacityHist);
+                        int R = (int)Math.Round(ColorGradient_Min.R + (ColorGradient_Max.R - ColorGradient_Min.R) * intensity);
+                        int G = (int)Math.Round(ColorGradient_Min.G + (ColorGradient_Max.G - ColorGradient_Min.G) * intensity);
+                        int B = (int)Math.Round(ColorGradient_Min.B + (ColorGradient_Max.B - ColorGradient_Min.B) * intensity);
+                        histColor = Color.FromArgb(A, R, G, B);
+                    }
+
+                    ChartRectangle rect = Chart.DrawRectangle($"{prefix}_{i}_VP_Normal", x1_Start, lowerY, x2, upperY, histColor);
+                    if (FillHistogram) rect.IsFilled = true;
+
+                    if (histRight)
+                    {
+                        rect.Time1 = x_displayEnd;
+                        rect.Time2 = x_displayEnd.AddMilliseconds(-dynLength);
+                    }
+                }
+                else
+                {
+                    // Buy vs Sell
+                    if (maxSide <= 0) continue;
+
+                    double currentBuy = VP_VolumesRank_Up.ContainsKey(priceKey) ? VP_VolumesRank_Up[priceKey] : 0;
+                    double currentSell = VP_VolumesRank_Down.ContainsKey(priceKey) ? VP_VolumesRank_Down[priceKey] : 0;
+
+                    double dynBuy = (currentBuy * (maxLength - (maxLength / maxHalfWidth))) / maxSide;
+                    double dynSell = (currentSell * proportion_VP) / maxSide;
+
+                    ChartRectangle buyRect = Chart.DrawRectangle($"{prefix}_{i}_VP_Buy", x1_Start, lowerY, x1_Start.AddMilliseconds(dynBuy), upperY, BuyColor);
+                    ChartRectangle sellRect = Chart.DrawRectangle($"{prefix}_{i}_VP_Sell", x1_Start, lowerY, x1_Start.AddMilliseconds(dynSell), upperY, SellColor);
+
+                    if (FillHistogram) { buyRect.IsFilled = true; sellRect.IsFilled = true; }
+
+                    if (histRight)
+                    {
+                        buyRect.Time1 = x_displayEnd;
+                        buyRect.Time2 = x_displayEnd.AddMilliseconds(-dynBuy);
+                        sellRect.Time1 = x_displayEnd;
+                        sellRect.Time2 = x_displayEnd.AddMilliseconds(-dynSell);
+                    }
+                }
+            }
+
+            // Draw VA + POC
+            if (VP_VolumesRank.Count > 0 && (ShowVA || ShowPOC))
+                Draw_VA_POC(iStart, x1_Start, x_displayEnd);
+        }
+
+        // ===== VP BARS (volume calculation) =====
+
+        /*
+            The Volume Calculation is exported, with adaptations, from FXcoder's VP 10.1.
+            https://gitlab.com/fxcoder-mql/vp
+        */
+        private void VP_Bars(int index)
+        {
+            DateTime startTime = Bars.OpenTimes[index];
+            DateTime endTime = IsLastBar && Bars.OpenTimes[index] == Bars.LastBar.OpenTime
+                ? Source_Bars.LastBar.OpenTime
+                : Bars.OpenTimes[index + 1];
+
+            int startSrcIdx = !IsLastBar ? _lastIdx_Source : _startIdx_Source;
+            bool trackBuySell = VolumeMode_Input == VolumeMode_Data.Buy_Sell;
+
+            for (int k = startSrcIdx; k < Source_Bars.Count; ++k)
+            {
+                Bar volBar = Source_Bars[k];
+
+                if (volBar.OpenTime < startTime || volBar.OpenTime > endTime)
+                {
+                    if (volBar.OpenTime > endTime)
+                    {
+                        _lastIdx_Source = k;
+                        break;
+                    }
+                    continue;
+                }
+
+                bool isBullish = volBar.Close >= volBar.Open;
+                // OHLC average tick volume
+                double avgVol = volBar.TickVolume / (volBar.Open + volBar.High + volBar.Low + volBar.Close / 4.0);
+
+                if (isBullish)
+                {
+                    for (int i = 0; i < Segments_VP.Count; i++)
+                    {
+                        double seg = Segments_VP[i];
+                        if (seg <= volBar.Open && seg >= volBar.Low)
+                            AddVolume(seg, avgVol, true, trackBuySell);
+                        if (seg <= volBar.High && seg >= volBar.Low)
+                            AddVolume(seg, avgVol, true, trackBuySell);
+                        if (seg <= volBar.High && seg >= volBar.Close)
+                            AddVolume(seg, avgVol, true, trackBuySell);
+                    }
+                }
+                else
+                {
+                    for (int i = 0; i < Segments_VP.Count; i++)
+                    {
+                        double seg = Segments_VP[i];
+                        if (seg >= volBar.Open && seg <= volBar.High)
+                            AddVolume(seg, avgVol, false, trackBuySell);
+                        if (seg <= volBar.High && seg >= volBar.Low)
+                            AddVolume(seg, avgVol, false, trackBuySell);
+                        if (seg >= volBar.Low && seg <= volBar.Close)
+                            AddVolume(seg, avgVol, false, trackBuySell);
+                    }
+                }
+            }
+
+            void AddVolume(double priceKey, double vol, bool bullish, bool bs)
+            {
+                if (!VP_VolumesRank.ContainsKey(priceKey))
+                    VP_VolumesRank.Add(priceKey, vol);
+                else
+                    VP_VolumesRank[priceKey] += vol;
+
+                if (!bs) return;
+
+                if (bullish)
+                {
+                    if (!VP_VolumesRank_Up.ContainsKey(priceKey))
+                        VP_VolumesRank_Up.Add(priceKey, vol);
+                    else
+                        VP_VolumesRank_Up[priceKey] += vol;
+                }
+                else
+                {
+                    if (!VP_VolumesRank_Down.ContainsKey(priceKey))
+                        VP_VolumesRank_Down.Add(priceKey, vol);
+                    else
+                        VP_VolumesRank_Down[priceKey] += vol;
+                }
+            }
+        }
+
+        // ===== LIVE UPDATE (same thread) =====
+
+        private void LiveVP_Update(int startIndex, int index)
+        {
+            double price = Bars.ClosePrices[index];
+            bool update = Math.Abs(price - _prevUpdatePrice) >= (rowHeight * 2) || _isUpdateVP;
+
+            if (update && index != startIndex)
+            {
+                for (int i = startIndex; i <= index; i++)
+                {
+                    if (i == startIndex)
+                    {
+                        VP_VolumesRank.Clear();
+                        VP_VolumesRank_Up.Clear();
+                        VP_VolumesRank_Down.Clear();
+                    }
+                    VolumeProfile(startIndex, i, i < index, false);
+                }
+            }
+            else if (index == startIndex)
+            {
+                VolumeProfile(startIndex, index);
+            }
+
+            _isUpdateVP = false;
+            _prevUpdatePrice = price;
+        }
+
+        // ===== LIVE UPDATE (concurrent) =====
+
+        private void LiveVP_Concurrent(int startIndex, int index)
+        {
+            double price = Bars.ClosePrices[index];
+            bool update = Math.Abs(price - _prevUpdatePrice) >= (rowHeight * 2) || _isUpdateVP;
+
+            if (update)
+            {
+                if (Bars.Count > _barsTimeArray.Length)
+                    lock (_lockBar)
+                        _barsTimeArray = Bars.OpenTimes.ToArray();
+
+                lock (_lockSource)
+                {
+                    _barsSourceList = new List<Bar>(Source_Bars);
+                    _workerSegments = new List<double>(Segments_VP);
+                }
+
+                _liveVP_RunWorker = true;
+            }
+
+            _cts ??= new CancellationTokenSource();
+            _mainVPTask ??= Task.Run(() => LiveVP_Worker(_cts.Token));
+            _liveStartIndex = startIndex;
+
+            if (index != startIndex)
+                lock (_lockMainVP)
+                    VolumeProfile(startIndex, index, false, true);
+        }
+
+        private void LiveVP_Worker(CancellationToken token)
+        {
+            var Worker_Normal = new Dictionary<double, double>();
+            var Worker_Up = new Dictionary<double, double>();
+            var Worker_Down = new Dictionary<double, double>();
+
+            DateTime lastTime = new();
+            IEnumerable<DateTime> TimesCopy = Array.Empty<DateTime>();
+            IEnumerable<Bar> BarsCopy = new List<Bar>();
+
+            while (!token.IsCancellationRequested)
+            {
+                if (!_liveVP_RunWorker)
+                {
+                    Thread.Sleep(100);
+                    continue;
+                }
+
+                try
+                {
+                    Worker_Normal = new();
+                    Worker_Up = new();
+                    Worker_Down = new();
+
+                    int startIdx = _liveStartIndex;
+                    DateTime lastBarTime = GetByInvoke(() => Bars.LastBar.OpenTime);
+
+                    if (lastTime != lastBarTime)
+                    {
+                        lock (_lockBar)
+                            TimesCopy = _barsTimeArray.Skip(startIdx);
+                        lastTime = lastBarTime;
+                    }
+                    int endIdx = TimesCopy.Count();
+
+                    IEnumerable<Bar> srcCopy;
+                    List<double> segCopy;
+                    lock (_lockSource)
+                    {
+                        srcCopy = _barsSourceList.Skip(_startIdx_Source);
+                        segCopy = new List<double>(_workerSegments);
+                    }
+                    BarsCopy = srcCopy;
+
+                    bool trackBS = VolumeMode_Input == VolumeMode_Data.Buy_Sell;
+
+                    for (int i = 0; i < endIdx; i++)
+                        Worker_VP_Bars(i, i == endIdx - 1, segCopy, BarsCopy, trackBS);
+
+                    lock (_lockMainVP)
+                    {
+                        VP_VolumesRank = Worker_Normal;
+                        VP_VolumesRank_Up = Worker_Up;
+                        VP_VolumesRank_Down = Worker_Down;
+
+                        _isUpdateVP = false;
+                        try { _prevUpdatePrice = BarsCopy.Last().Close; } catch { }
+                    }
+                }
+                catch (Exception e) { Print($"[JCO VP Daily] Worker error: {e.Message}"); }
+
+                _liveVP_RunWorker = false;
+            }
+
+            void Worker_VP_Bars(int idx, bool isLast, List<double> segs, IEnumerable<Bar> bars, bool trackBS)
+            {
+                DateTime startTime = TimesCopy.ElementAt(idx);
+                DateTime endTime = isLast ? bars.Last().OpenTime : TimesCopy.ElementAt(idx + 1);
+
+                foreach (Bar volBar in bars)
+                {
+                    if (volBar.OpenTime < startTime || volBar.OpenTime > endTime)
+                    {
+                        if (volBar.OpenTime > endTime) break;
+                        continue;
+                    }
+
+                    bool isBullish = volBar.Close >= volBar.Open;
+                    double avgVol = volBar.TickVolume / (volBar.Open + volBar.High + volBar.Low + volBar.Close / 4.0);
+
+                    if (isBullish)
+                    {
+                        foreach (double seg in segs)
+                        {
+                            if (seg <= volBar.Open && seg >= volBar.Low) AddW(seg, avgVol, true, trackBS);
+                            if (seg <= volBar.High && seg >= volBar.Low) AddW(seg, avgVol, true, trackBS);
+                            if (seg <= volBar.High && seg >= volBar.Close) AddW(seg, avgVol, true, trackBS);
+                        }
+                    }
+                    else
+                    {
+                        foreach (double seg in segs)
+                        {
+                            if (seg >= volBar.Open && seg <= volBar.High) AddW(seg, avgVol, false, trackBS);
+                            if (seg <= volBar.High && seg >= volBar.Low) AddW(seg, avgVol, false, trackBS);
+                            if (seg >= volBar.Low && seg <= volBar.Close) AddW(seg, avgVol, false, trackBS);
+                        }
+                    }
+                }
+
+                void AddW(double priceKey, double vol, bool bullish, bool bs)
+                {
+                    if (!Worker_Normal.ContainsKey(priceKey)) Worker_Normal.Add(priceKey, vol);
+                    else Worker_Normal[priceKey] += vol;
+
+                    if (!bs) return;
+                    if (bullish)
+                    {
+                        if (!Worker_Up.ContainsKey(priceKey)) Worker_Up.Add(priceKey, vol);
+                        else Worker_Up[priceKey] += vol;
+                    }
+                    else
+                    {
+                        if (!Worker_Down.ContainsKey(priceKey)) Worker_Down.Add(priceKey, vol);
+                        else Worker_Down[priceKey] += vol;
+                    }
+                }
+            }
+        }
+
+        // ===== DESTROY =====
+
+        protected override void OnDestroy()
+        {
+            _cts?.Cancel();
+        }
+
+        // ===== VA + POC DRAWING =====
+
+        private void Draw_VA_POC(int iStart, DateTime x1_Start, DateTime xBar)
+        {
+            double[] va = VA_Calculation();
+            if (va == null || va.Length < 3) return;
+
+            double priceVAL = va[0];
+            double priceVAH = va[1];
+            double pricePOC = va[2];
+
+            string prefix = $"{iStart}";
+
+            // Extension endpoint (next day midnight)
+            DateTime extDate = GetTodayStartUtc().AddDays(1);
+
+            if (ShowPOC || ShowVA)
+            {
+                ChartTrendLine pocLine = Chart.DrawTrendLine($"{prefix}_POC", x1_Start, pricePOC - rowHeight, xBar, pricePOC - rowHeight, ColorPOC);
+                pocLine.LineStyle = LineStylePOC;
+                pocLine.Thickness = ThicknessPOC;
+                pocLine.Comment = "POC";
+                if (ExtendPOC) pocLine.Time2 = extDate;
+            }
+
+            if (ShowVA)
+            {
+                ChartTrendLine vahLine = Chart.DrawTrendLine($"{prefix}_VAH", x1_Start, priceVAH + rowHeight, xBar, priceVAH + rowHeight, ColorVAH);
+                ChartTrendLine valLine = Chart.DrawTrendLine($"{prefix}_VAL", x1_Start, priceVAL, xBar, priceVAL, ColorVAL);
+
+                vahLine.LineStyle = LineStyleVA; vahLine.Thickness = ThicknessVA; vahLine.Comment = "VAH";
+                valLine.LineStyle = LineStyleVA; valLine.Thickness = ThicknessVA; valLine.Comment = "VAL";
+
+                int vaAlpha = (int)(2.55 * OpacityVA);
+                Color vaFill = Color.FromArgb(vaAlpha, VAColor.R, VAColor.G, VAColor.B);
+                ChartRectangle rectVA = Chart.DrawRectangle($"{prefix}_RectVA", x1_Start, priceVAL, xBar, priceVAH + rowHeight, vaFill);
+                rectVA.IsFilled = true;
+
+                if (ExtendVA)
+                {
+                    vahLine.Time2 = extDate;
+                    valLine.Time2 = extDate;
+                    rectVA.Time2 = extDate;
+                }
+            }
+        }
+
+        // ===== VA CALCULATION (standard Market Profile) =====
+
+        /*
+            Standard Market Profile Value Area calculation.
+            Reference: https://onlinelibrary.wiley.com/doi/pdf/10.1002/9781118659724.app1
+        */
+        private double[] VA_Calculation()
+        {
+            if (VP_VolumesRank.Count < 4) return null;
+
+            // Find POC (Point of Control = price with maximum volume)
+            double maxVol = VP_VolumesRank.Values.Max();
+            double pricePOC = 0;
+            foreach (var kv in VP_VolumesRank)
+                if (kv.Value == maxVol) { pricePOC = kv.Key; break; }
+
+            double totalVol = VP_VolumesRank.Values.Sum();
+            double targetVA = Math.Round((PercentVA * totalVol) / 100.0);
+
+            // Prices above and below POC, sorted from POC outward
+            List<double> upKeys = Segments_VP
+                .Where(p => VP_VolumesRank.ContainsKey(p) && p > pricePOC)
+                .OrderBy(p => p).ToList();
+
+            List<double> downKeys = Segments_VP
+                .Where(p => VP_VolumesRank.ContainsKey(p) && p < pricePOC)
+                .OrderByDescending(p => p).ToList();
+
+            if (!upKeys.Any() || !downKeys.Any())
+                return new[] { pricePOC - rowHeight * 2, pricePOC + rowHeight / 2, pricePOC };
+
+            double sumVA = maxVol;
+            double priceVAH = pricePOC;
+            double priceVAL = pricePOC;
+
+            int uIdx = 0;
+            int dIdx = 0;
+
+            while (sumVA < targetVA)
+            {
+                // Sum of next 2 prices above current VAH
+                double sum2Up = 0;
+                int nextUi = uIdx;
+                while (nextUi < upKeys.Count && nextUi < uIdx + 2)
+                    sum2Up += VP_VolumesRank[upKeys[nextUi++]];
+
+                // Sum of next 2 prices below current VAL
+                double sum2Down = 0;
+                int nextDi = dIdx;
+                while (nextDi < downKeys.Count && nextDi < dIdx + 2)
+                    sum2Down += VP_VolumesRank[downKeys[nextDi++]];
+
+                if (sum2Up == 0 && sum2Down == 0) break;
+
+                if (sum2Up >= sum2Down && uIdx < upKeys.Count)
+                {
+                    // Expand upward
+                    for (int k = uIdx; k < nextUi; k++)
+                    {
+                        sumVA += VP_VolumesRank[upKeys[k]];
+                        priceVAH = upKeys[k];
+                    }
+                    uIdx = nextUi;
+                }
+                else if (dIdx < downKeys.Count)
+                {
+                    // Expand downward
+                    for (int k = dIdx; k < nextDi; k++)
+                    {
+                        sumVA += VP_VolumesRank[downKeys[k]];
+                        priceVAL = downKeys[k];
+                    }
+                    dIdx = nextDi;
+                }
+                else break;
+            }
+
+            return new[] { priceVAL, priceVAH, pricePOC };
+        }
+
+        // ===== HISTORY LOADING =====
+
+        public void LoadMoreHistory_IfNeeded()
+        {
+            DateTime todayStartUtc = GetTodayStartUtc();
+
+            if (LoadBarsStrategy_Input == LoadBarsStrategy_Data.Async)
+            {
+                if (Source_Bars.OpenTimes.FirstOrDefault() > todayStartUtc)
+                {
+                    _startAsyncLoading = false;
+                    _isLoadingComplete = false;
+                    _isAsyncLoading = true;
+                    Timer.Start(TimeSpan.FromSeconds(0.5));
+                }
+                return;
+            }
+
+            // Sync loading
+            if (Source_Bars.OpenTimes.FirstOrDefault() > todayStartUtc)
+            {
+                PopupNotification popup = Notifications.ShowPopup(NOTIFY_CAPTION,
+                    $"[{Symbol.Name}] Loading {SourceTimeframe.ShortName} bars...",
+                    PopupNotificationState.InProgress);
+
+                while (Source_Bars.OpenTimes.FirstOrDefault() > todayStartUtc)
+                {
+                    int loaded = Source_Bars.LoadMoreHistory();
+                    if (loaded == 0) break;
+                }
+
+                popup.Complete(PopupNotificationState.Success);
+            }
+        }
+
+        protected override void OnTimer()
+        {
+            if (!_isAsyncLoading) return;
+
+            if (!_startAsyncLoading)
+            {
+                _asyncBarsPopup = Notifications.ShowPopup(
+                    NOTIFY_CAPTION,
+                    $"[{Symbol.Name}] Loading async {SourceTimeframe.ShortName} bars...",
+                    PopupNotificationState.InProgress);
+            }
+
+            if (!_isLoadingComplete)
+            {
+                DateTime todayStartUtc = GetTodayStartUtc();
+
+                Source_Bars.LoadMoreHistoryAsync(args =>
+                {
+                    DateTime firstDate = args.Bars.FirstOrDefault().OpenTime;
+                    if (firstDate != default && firstDate <= todayStartUtc)
+                    {
+                        if (_asyncBarsPopup.State != PopupNotificationState.Success)
+                            _asyncBarsPopup.Complete(PopupNotificationState.Success);
+                        _isLoadingComplete = true;
+                    }
+                });
+
+                _startAsyncLoading = true;
+            }
+            else
+            {
+                // Reload complete - recalculate
+                _startIdx_Source = 0;
+                _lastIdx_Source = 0;
+                _isUpdateVP = true;
+                _isAsyncLoading = false;
+                Timer.Stop();
+            }
+        }
+
+        // ===== UTILITIES =====
+
+        /*
+            GetByInvoke: safely access cTrader objects from background threads.
+            Code generated by LLM, adapted from Free Volume Profile v2.0.
+        */
+        public T GetByInvoke<T>(Func<T> func)
+        {
+            T result = default;
+            var done = new ManualResetEventSlim(false);
+            BeginInvokeOnMainThread(() =>
+            {
+                try { result = func(); }
+                finally { done.Set(); }
+            });
+            done.Wait();
+            return result;
+        }
+
+        private void DrawOnScreen(string msg)
+        {
+            Chart.DrawStaticText("jco_msg1", msg, VerticalAlignment.Top, HorizontalAlignment.Center, Color.LightBlue);
+        }
+
+        private void DrawOnScreen2(string msg)
+        {
+            Chart.DrawStaticText("jco_msg2", msg, VerticalAlignment.Top, HorizontalAlignment.Left, Color.LightBlue);
+        }
+    }
+}
