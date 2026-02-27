@@ -1,13 +1,13 @@
 // =====================================================
 // JCO Volume Profile Daily
 // =====================================================
-// Version: 1.1
-// Date: 2026-02-26
+// Version: 1.2
+// Date: 2026-02-27
 // GitHub: https://github.com/jcornierfra/cTrader-Indicator-JCO-Volume-Profile-Daily
 //
 // Simplified daily volume profile indicator.
 // Modes: Normal, Gradient (default), Buy_Sell
-// Current day only — Server Midnight or New York Midnight (DST-aware).
+// Current day + optional lookback — Server Midnight or New York Midnight (DST-aware).
 // POC, Value Area and Volume Zones configurable via parameters.
 //
 // Based on Free Volume Profile v2.0 by srlcarlg.
@@ -16,6 +16,12 @@
 // Volume calculation from FXcoder's VP 10.1 (MIT).
 //
 // Changelog:
+// v1.2 (2026-02-27)
+//   - Added Lookback parameter: display volume profile for N previous days
+//   - Past day histograms anchored to session first bar (fixed)
+//   - Past day POC/VA bounded to their own session
+//   - Past day Volume Zones extend to the current bar (like today)
+//
 // v1.1 (2026-02-26)
 //   - Added Volume Zones: threshold-based high-volume areas
 //     with row extension and automatic merge when zones touch
@@ -90,6 +96,9 @@ namespace cAlgo
 
         [Parameter("Source Timeframe:", DefaultValue = "Minute", Group = "==== JCO Volume Profile Daily ====")]
         public TimeFrame SourceTimeframe { get; set; }
+
+        [Parameter("Lookback (days):", DefaultValue = 0, MinValue = 0, MaxValue = 10, Group = "==== JCO Volume Profile Daily ====")]
+        public int Lookback { get; set; }
 
         // ==== Histogram ====
 
@@ -191,6 +200,23 @@ namespace cAlgo
         [Parameter("Opacity Volume Zone:", DefaultValue = 30, MinValue = 5, MaxValue = 100, Group = "==== Volume Zones ====")]
         public int OpacityVolumeZone { get; set; }
 
+        // ===== PAST SESSION DATA =====
+
+        private class SessionVPData
+        {
+            public DateTime SessionStart;
+            public DateTime SessionEnd;
+            public string Prefix;
+            public int FirstBarIndex = -1;
+            public int LastBarIndex  = -1;
+            public List<double> Segments          = new();
+            public Dictionary<double, double> Volumes     = new();
+            public Dictionary<double, double> VolumesUp   = new();
+            public Dictionary<double, double> VolumesDown = new();
+            public bool IsComputed  = false;
+            public int PrevZoneCount = 0;
+        }
+
         // ===== PRIVATE FIELDS =====
 
         private const string NOTIFY_CAPTION = "JCO Volume Profile Daily";
@@ -233,9 +259,12 @@ namespace cAlgo
         private int _liveStartIndex = 0;
         private List<double> _workerSegments = new();
 
-        // Volume zones cleanup tracking
+        // Volume zones cleanup tracking (current day)
         private int _prevZoneCount = 0;
-        private string _lastZonePrefix = "";
+
+        // Past days
+        private List<SessionVPData> _pastDays = new();
+        private DateTime _lastTodayStart = default;
 
         // Async loading
         private bool _startAsyncLoading = false;
@@ -284,7 +313,7 @@ namespace cAlgo
             }
 
             // Only process bars from today
-            DateTime todayStartUtc = GetTodayStartUtc();
+            DateTime todayStartUtc = GetSessionStartUtc();
             if (Bars.OpenTimes[index] < todayStartUtc)
                 return;
 
@@ -314,24 +343,53 @@ namespace cAlgo
                     LoadMoreHistory_IfNeeded();
                     _isEndChart = true;
                 }
+
+                // Past days
+                if (Lookback > 0)
+                {
+                    DateTime todayStart = GetSessionStartUtc();
+
+                    // Rebuild list when day changes
+                    if (todayStart != _lastTodayStart)
+                    {
+                        CleanupPastDays();
+                        _pastDays.Clear();
+                        _lastTodayStart = todayStart;
+
+                        for (int n = 1; n <= Lookback; n++)
+                            _pastDays.Add(new SessionVPData
+                            {
+                                SessionStart = GetSessionStartUtc(n),
+                                SessionEnd   = GetSessionStartUtc(n - 1),
+                                Prefix       = $"D{n}",
+                            });
+                    }
+
+                    foreach (var d in _pastDays)
+                    {
+                        if (!d.IsComputed)
+                            ComputePastDay(d);
+                        DrawPastDay(d);
+                    }
+                }
             }
         }
 
         // ===== DAY START =====
 
-        private DateTime GetTodayStartUtc()
+        private DateTime GetSessionStartUtc(int daysAgo = 0)
         {
             DateTime nowUtc = Server.Time;
 
             if (DayStartMode_Input == DayStartMode_Data.Server_Midnight)
-                return nowUtc.Date; // UTC midnight
+                return nowUtc.Date.AddDays(-daysAgo);
 
             // New York midnight
             if (_nyTimeZone == null)
-                return nowUtc.Date; // fallback to UTC
+                return nowUtc.Date.AddDays(-daysAgo);
 
             DateTime nowNy = TimeZoneInfo.ConvertTimeFromUtc(nowUtc, _nyTimeZone);
-            DateTime nyMidnight = nowNy.Date;
+            DateTime nyMidnight = nowNy.Date.AddDays(-daysAgo);
             return TimeZoneInfo.ConvertTimeToUtc(nyMidnight, _nyTimeZone);
         }
 
@@ -346,7 +404,32 @@ namespace cAlgo
             VP_VolumesRank_Up.Clear();
             VP_VolumesRank_Down.Clear();
 
+            _prevZoneCount = 0;
             _clearIdx_MainVP = index == startIndex ? index : (index - 1);
+        }
+
+        private void CleanupPastDays()
+        {
+            foreach (var data in _pastDays)
+            {
+                // Histogram bars
+                for (int i = 0; i < data.Segments.Count; i++)
+                {
+                    Chart.RemoveObject($"{data.Prefix}_{i}_VP_Normal");
+                    Chart.RemoveObject($"{data.Prefix}_{i}_VP_Buy");
+                    Chart.RemoveObject($"{data.Prefix}_{i}_VP_Sell");
+                }
+
+                // POC + VA
+                Chart.RemoveObject($"{data.Prefix}_POC");
+                Chart.RemoveObject($"{data.Prefix}_VAH");
+                Chart.RemoveObject($"{data.Prefix}_VAL");
+                Chart.RemoveObject($"{data.Prefix}_RectVA");
+
+                // Zones
+                for (int i = 0; i < data.PrevZoneCount; i++)
+                    Chart.RemoveObject($"{data.Prefix}_VZ_{i}");
+            }
         }
 
         // ===== SEGMENTS =====
@@ -407,7 +490,7 @@ namespace cAlgo
             int visibleStart = Math.Max(iStart, Chart.FirstVisibleBarIndex);
             DateTime x1_Start = Bars.OpenTimes[visibleStart];
 
-            // Effective width: at least DisplayWidthBars, expanding up to MaxWidthPercent% of visible chart
+            // Effective width: capped at DisplayWidthBars and at MaxWidthPercent% of visible chart
             int visibleBars = Chart.LastVisibleBarIndex - Chart.FirstVisibleBarIndex + 1;
             int fromPercent = (int)(visibleBars * MaxWidthPercent / 100.0);
             int effectiveWidth = Math.Min(DisplayWidthBars, fromPercent);
@@ -528,11 +611,11 @@ namespace cAlgo
 
             // Draw VA + POC
             if (VP_VolumesRank.Count > 0 && (ShowVA || ShowPOC))
-                Draw_VA_POC(iStart, x1_Start, x_displayEnd);
+                Draw_VA_POC(prefix, x1_Start, x_displayEnd);
 
             // Draw volume zones
             if (VP_VolumesRank.Count > 0)
-                Draw_VolumeZones(x1_Start, Bars.OpenTimes[index], prefix);
+                Draw_VolumeZones(x1_Start, Bars.OpenTimes[index], prefix, Segments_VP, VP_VolumesRank, ref _prevZoneCount);
         }
 
         // ===== VP BARS (volume calculation) =====
@@ -623,6 +706,244 @@ namespace cAlgo
             }
         }
 
+        // ===== PAST DAYS COMPUTATION =====
+
+        private void ComputePastDay(SessionVPData data)
+        {
+            data.Segments.Clear();
+            data.Volumes.Clear();
+            data.VolumesUp.Clear();
+            data.VolumesDown.Clear();
+            data.FirstBarIndex = -1;
+            data.LastBarIndex  = -1;
+
+            // 1. Find session bounds on chart timeframe
+            double sessionHigh = double.MinValue;
+            double sessionLow  = double.MaxValue;
+            double sessionOpen = 0;
+
+            for (int i = 0; i < Bars.Count; i++)
+            {
+                DateTime t = Bars.OpenTimes[i];
+                if (t < data.SessionStart) continue;
+                if (t >= data.SessionEnd) break;
+
+                if (data.FirstBarIndex == -1)
+                {
+                    data.FirstBarIndex = i;
+                    sessionOpen = Bars.OpenPrices[i];
+                }
+
+                data.LastBarIndex = i;
+
+                if (Bars.HighPrices[i] > sessionHigh) sessionHigh = Bars.HighPrices[i];
+                if (Bars.LowPrices[i] < sessionLow)  sessionLow  = Bars.LowPrices[i];
+            }
+
+            if (data.FirstBarIndex == -1 || sessionHigh == double.MinValue)
+            {
+                data.IsComputed = true;
+                return;
+            }
+
+            // 2. Build segments from session open (same logic as CreateSegments)
+            var segs = new List<double>();
+            double prev = sessionOpen;
+            while (prev >= sessionLow - rowHeight)
+            {
+                segs.Add(prev);
+                prev = Math.Abs(prev - rowHeight);
+            }
+            prev = sessionOpen;
+            while (prev <= sessionHigh + rowHeight)
+            {
+                segs.Add(prev);
+                prev = Math.Abs(prev + rowHeight);
+            }
+            data.Segments = segs.OrderBy(x => x).ToList();
+
+            // 3. Accumulate volume from source bars within the session
+            bool trackBS = VolumeMode_Input == VolumeMode_Data.Buy_Sell;
+
+            for (int k = 0; k < Source_Bars.Count; k++)
+            {
+                Bar volBar = Source_Bars[k];
+                if (volBar.OpenTime < data.SessionStart) continue;
+                if (volBar.OpenTime >= data.SessionEnd) break;
+
+                bool isBullish = volBar.Close >= volBar.Open;
+                double avgVol = volBar.TickVolume / (volBar.Open + volBar.High + volBar.Low + volBar.Close / 4.0);
+
+                for (int i = 0; i < data.Segments.Count; i++)
+                {
+                    double seg = data.Segments[i];
+                    if (isBullish)
+                    {
+                        if (seg <= volBar.Open && seg >= volBar.Low) AddVol(seg, avgVol, true, trackBS);
+                        if (seg <= volBar.High && seg >= volBar.Low) AddVol(seg, avgVol, true, trackBS);
+                        if (seg <= volBar.High && seg >= volBar.Close) AddVol(seg, avgVol, true, trackBS);
+                    }
+                    else
+                    {
+                        if (seg >= volBar.Open && seg <= volBar.High) AddVol(seg, avgVol, false, trackBS);
+                        if (seg <= volBar.High && seg >= volBar.Low) AddVol(seg, avgVol, false, trackBS);
+                        if (seg >= volBar.Low && seg <= volBar.Close) AddVol(seg, avgVol, false, trackBS);
+                    }
+                }
+            }
+
+            data.IsComputed = true;
+
+            void AddVol(double priceKey, double vol, bool bullish, bool bs)
+            {
+                if (!data.Volumes.ContainsKey(priceKey)) data.Volumes[priceKey] = vol;
+                else data.Volumes[priceKey] += vol;
+
+                if (!bs) return;
+                if (bullish)
+                {
+                    if (!data.VolumesUp.ContainsKey(priceKey)) data.VolumesUp[priceKey] = vol;
+                    else data.VolumesUp[priceKey] += vol;
+                }
+                else
+                {
+                    if (!data.VolumesDown.ContainsKey(priceKey)) data.VolumesDown[priceKey] = vol;
+                    else data.VolumesDown[priceKey] += vol;
+                }
+            }
+        }
+
+        // ===== PAST DAY DRAWING =====
+
+        private void DrawPastDay(SessionVPData data)
+        {
+            if (!data.IsComputed || data.FirstBarIndex < 0 || data.Segments.Count == 0 || data.Volumes.Count == 0)
+                return;
+
+            DateTime xLeft  = Bars.OpenTimes[data.FirstBarIndex];
+            DateTime xRight = Bars.OpenTimes[data.LastBarIndex];
+
+            // Histogram width — same logic as current day but anchored to session first bar
+            int visibleBars = Chart.LastVisibleBarIndex - Chart.FirstVisibleBarIndex + 1;
+            int fromPercent = (int)(visibleBars * MaxWidthPercent / 100.0);
+            int effectiveWidth = Math.Min(DisplayWidthBars, fromPercent);
+
+            int displayEndIdx = data.FirstBarIndex + effectiveWidth;
+            DateTime x_histEnd;
+            if (displayEndIdx < Bars.Count)
+            {
+                x_histEnd = Bars.OpenTimes[displayEndIdx];
+            }
+            else if (Bars.Count >= 2)
+            {
+                TimeSpan barDur = Bars.OpenTimes[Bars.Count - 1] - Bars.OpenTimes[Bars.Count - 2];
+                x_histEnd = Bars.OpenTimes[Bars.Count - 1].AddTicks(barDur.Ticks * (displayEndIdx - Bars.Count + 1));
+            }
+            else
+            {
+                x_histEnd = xLeft;
+            }
+
+            double maxLength = x_histEnd.Subtract(xLeft).TotalMilliseconds;
+            if (maxLength <= 0) return;
+
+            double maxWidth = HistWidth_Input switch
+            {
+                HistWidth_Data._15 => 1.25,
+                HistWidth_Data._30 => 1.50,
+                HistWidth_Data._50 => 2.0,
+                _ => 3.0
+            };
+            double maxHalfWidth = HistWidth_Input switch
+            {
+                HistWidth_Data._15 => 1.12,
+                HistWidth_Data._30 => 1.25,
+                HistWidth_Data._50 => 1.40,
+                _ => 1.75
+            };
+
+            double proportion_VP = maxLength - (maxLength / maxWidth);
+            if (HistWidth_Input == HistWidth_Data._100)
+                proportion_VP = maxLength;
+
+            bool useGradient = VolumeMode_Input == VolumeMode_Data.Gradient;
+            bool isBuySell   = VolumeMode_Input == VolumeMode_Data.Buy_Sell;
+            bool histRight   = HistSide_Input == HistSide_Data.Right;
+            string prefix    = data.Prefix;
+
+            double maxNormal = !isBuySell && data.Volumes.Any() ? data.Volumes.Values.Max() : 0;
+            double buyMax    = isBuySell && data.VolumesUp.Any()   ? data.VolumesUp.Values.Max()   : 0;
+            double sellMax   = isBuySell && data.VolumesDown.Any() ? data.VolumesDown.Values.Max() : 0;
+            double maxSide   = Math.Max(buyMax, sellMax);
+
+            for (int i = 0; i < data.Segments.Count; i++)
+            {
+                double priceKey = data.Segments[i];
+                if (!data.Volumes.ContainsKey(priceKey)) continue;
+
+                double lowerY = priceKey - rowHeight;
+                double upperY = priceKey;
+
+                if (!isBuySell)
+                {
+                    double vol = data.Volumes[priceKey];
+                    if (maxNormal <= 0) continue;
+
+                    double dynLength = (vol * proportion_VP) / maxNormal;
+                    DateTime x2 = xLeft.AddMilliseconds(dynLength);
+
+                    Color histColor = HistColor;
+                    if (useGradient)
+                    {
+                        double intensity = vol / maxNormal;
+                        int A = (int)(2.55 * OpacityHist);
+                        int R = (int)Math.Round(ColorGradient_Min.R + (ColorGradient_Max.R - ColorGradient_Min.R) * intensity);
+                        int G = (int)Math.Round(ColorGradient_Min.G + (ColorGradient_Max.G - ColorGradient_Min.G) * intensity);
+                        int B = (int)Math.Round(ColorGradient_Min.B + (ColorGradient_Max.B - ColorGradient_Min.B) * intensity);
+                        histColor = Color.FromArgb(A, R, G, B);
+                    }
+
+                    ChartRectangle rect = Chart.DrawRectangle($"{prefix}_{i}_VP_Normal", xLeft, lowerY, x2, upperY, histColor);
+                    if (FillHistogram) rect.IsFilled = true;
+
+                    if (histRight)
+                    {
+                        rect.Time1 = x_histEnd;
+                        rect.Time2 = x_histEnd.AddMilliseconds(-dynLength);
+                    }
+                }
+                else
+                {
+                    if (maxSide <= 0) continue;
+
+                    double currentBuy  = data.VolumesUp.ContainsKey(priceKey)   ? data.VolumesUp[priceKey]   : 0;
+                    double currentSell = data.VolumesDown.ContainsKey(priceKey) ? data.VolumesDown[priceKey] : 0;
+
+                    double dynBuy  = (currentBuy  * (maxLength - (maxLength / maxHalfWidth))) / maxSide;
+                    double dynSell = (currentSell * proportion_VP) / maxSide;
+
+                    ChartRectangle buyRect  = Chart.DrawRectangle($"{prefix}_{i}_VP_Buy",  xLeft, lowerY, xLeft.AddMilliseconds(dynBuy),  upperY, BuyColor);
+                    ChartRectangle sellRect = Chart.DrawRectangle($"{prefix}_{i}_VP_Sell", xLeft, lowerY, xLeft.AddMilliseconds(dynSell), upperY, SellColor);
+
+                    if (FillHistogram) { buyRect.IsFilled = true; sellRect.IsFilled = true; }
+
+                    if (histRight)
+                    {
+                        buyRect.Time1  = x_histEnd; buyRect.Time2  = x_histEnd.AddMilliseconds(-dynBuy);
+                        sellRect.Time1 = x_histEnd; sellRect.Time2 = x_histEnd.AddMilliseconds(-dynSell);
+                    }
+                }
+            }
+
+            // POC + VA bounded to this session
+            if (data.Volumes.Count > 0 && (ShowVA || ShowPOC))
+                Draw_VA_POC(prefix, xLeft, xRight, data.Segments, data.Volumes, isPastDay: true);
+
+            // Zones extend to the current (rightmost) bar
+            DateTime xZoneRight = Bars.OpenTimes[Bars.Count - 1];
+            if (data.Volumes.Count > 0)
+                Draw_VolumeZones(xLeft, xZoneRight, prefix, data.Segments, data.Volumes, ref data.PrevZoneCount);
+        }
 
         // ===== LIVE UPDATE (concurrent) =====
 
@@ -779,31 +1100,26 @@ namespace cAlgo
 
         protected override void OnDestroy()
         {
+            CleanupPastDays();
             _cts?.Cancel();
         }
 
         // ===== VOLUME ZONES DRAWING =====
 
-        private void Draw_VolumeZones(DateTime xLeft, DateTime xRight, string prefix)
+        private void Draw_VolumeZones(DateTime xLeft, DateTime xRight, string prefix,
+            List<double> segs, Dictionary<double, double> vols, ref int prevZoneCount)
         {
-            // Reset cleanup counter when day changes (new prefix)
-            if (prefix != _lastZonePrefix)
-            {
-                _prevZoneCount = 0;
-                _lastZonePrefix = prefix;
-            }
-
             // Remove zones from previous draw
-            for (int i = 0; i < _prevZoneCount; i++)
+            for (int i = 0; i < prevZoneCount; i++)
                 Chart.RemoveObject($"{prefix}_VZ_{i}");
 
-            if (!ShowVolumeZones || VP_VolumesRank.Count == 0)
+            if (!ShowVolumeZones || vols.Count == 0)
             {
-                _prevZoneCount = 0;
+                prevZoneCount = 0;
                 return;
             }
 
-            double maxVol = VP_VolumesRank.Values.Max();
+            double maxVol = vols.Values.Max();
             double threshold = maxVol * VolumeZoneThreshold / 100.0;
             int alpha = (int)(2.55 * OpacityVolumeZone);
             Color zoneColor = Color.FromArgb(alpha, ColorVolumeZone.R, ColorVolumeZone.G, ColorVolumeZone.B);
@@ -814,10 +1130,10 @@ namespace cAlgo
             double zoneBottom = 0;
             double zoneTop = 0;
 
-            for (int i = 0; i < Segments_VP.Count; i++)
+            for (int i = 0; i < segs.Count; i++)
             {
-                double priceKey = Segments_VP[i];
-                bool above = VP_VolumesRank.ContainsKey(priceKey) && VP_VolumesRank[priceKey] >= threshold;
+                double priceKey = segs[i];
+                bool above = vols.ContainsKey(priceKey) && vols[priceKey] >= threshold;
 
                 if (above && !inZone)
                 {
@@ -864,24 +1180,23 @@ namespace cAlgo
                 r.IsFilled = true;
             }
 
-            _prevZoneCount = zoneIdx;
+            prevZoneCount = zoneIdx;
         }
 
         // ===== VA + POC DRAWING =====
 
-        private void Draw_VA_POC(int iStart, DateTime x1_Start, DateTime xBar)
+        private void Draw_VA_POC(string prefix, DateTime x1_Start, DateTime xBar,
+            List<double> segs = null, Dictionary<double, double> vols = null, bool isPastDay = false)
         {
-            double[] va = VA_Calculation();
+            double[] va = VA_Calculation(segs, vols);
             if (va == null || va.Length < 3) return;
 
             double priceVAL = va[0];
             double priceVAH = va[1];
             double pricePOC = va[2];
 
-            string prefix = $"{iStart}";
-
-            // Extension endpoint (next day midnight)
-            DateTime extDate = GetTodayStartUtc().AddDays(1);
+            // Extension endpoint (next day midnight) — only for current day
+            DateTime extDate = isPastDay ? xBar : GetSessionStartUtc().AddDays(1);
 
             if (ShowPOC || ShowVA)
             {
@@ -889,7 +1204,7 @@ namespace cAlgo
                 pocLine.LineStyle = LineStylePOC;
                 pocLine.Thickness = ThicknessPOC;
                 pocLine.Comment = "POC";
-                if (ExtendPOC) pocLine.Time2 = extDate;
+                if (!isPastDay && ExtendPOC) pocLine.Time2 = extDate;
             }
 
             if (ShowVA)
@@ -905,7 +1220,7 @@ namespace cAlgo
                 ChartRectangle rectVA = Chart.DrawRectangle($"{prefix}_RectVA", x1_Start, priceVAL, xBar, priceVAH + rowHeight, vaFill);
                 rectVA.IsFilled = true;
 
-                if (ExtendVA)
+                if (!isPastDay && ExtendVA)
                 {
                     vahLine.Time2 = extDate;
                     valLine.Time2 = extDate;
@@ -920,26 +1235,29 @@ namespace cAlgo
             Standard Market Profile Value Area calculation.
             Reference: https://onlinelibrary.wiley.com/doi/pdf/10.1002/9781118659724.app1
         */
-        private double[] VA_Calculation()
+        private double[] VA_Calculation(List<double> segs = null, Dictionary<double, double> vols = null)
         {
-            if (VP_VolumesRank.Count < 4) return null;
+            segs ??= Segments_VP;
+            vols ??= VP_VolumesRank;
+
+            if (vols.Count < 4) return null;
 
             // Find POC (Point of Control = price with maximum volume)
-            double maxVol = VP_VolumesRank.Values.Max();
+            double maxVol = vols.Values.Max();
             double pricePOC = 0;
-            foreach (var kv in VP_VolumesRank)
+            foreach (var kv in vols)
                 if (kv.Value == maxVol) { pricePOC = kv.Key; break; }
 
-            double totalVol = VP_VolumesRank.Values.Sum();
+            double totalVol = vols.Values.Sum();
             double targetVA = Math.Round((PercentVA * totalVol) / 100.0);
 
             // Prices above and below POC, sorted from POC outward
-            List<double> upKeys = Segments_VP
-                .Where(p => VP_VolumesRank.ContainsKey(p) && p > pricePOC)
+            List<double> upKeys = segs
+                .Where(p => vols.ContainsKey(p) && p > pricePOC)
                 .OrderBy(p => p).ToList();
 
-            List<double> downKeys = Segments_VP
-                .Where(p => VP_VolumesRank.ContainsKey(p) && p < pricePOC)
+            List<double> downKeys = segs
+                .Where(p => vols.ContainsKey(p) && p < pricePOC)
                 .OrderByDescending(p => p).ToList();
 
             if (!upKeys.Any() || !downKeys.Any())
@@ -958,13 +1276,13 @@ namespace cAlgo
                 double sum2Up = 0;
                 int nextUi = uIdx;
                 while (nextUi < upKeys.Count && nextUi < uIdx + 2)
-                    sum2Up += VP_VolumesRank[upKeys[nextUi++]];
+                    sum2Up += vols[upKeys[nextUi++]];
 
                 // Sum of next 2 prices below current VAL
                 double sum2Down = 0;
                 int nextDi = dIdx;
                 while (nextDi < downKeys.Count && nextDi < dIdx + 2)
-                    sum2Down += VP_VolumesRank[downKeys[nextDi++]];
+                    sum2Down += vols[downKeys[nextDi++]];
 
                 if (sum2Up == 0 && sum2Down == 0) break;
 
@@ -973,7 +1291,7 @@ namespace cAlgo
                     // Expand upward
                     for (int k = uIdx; k < nextUi; k++)
                     {
-                        sumVA += VP_VolumesRank[upKeys[k]];
+                        sumVA += vols[upKeys[k]];
                         priceVAH = upKeys[k];
                     }
                     uIdx = nextUi;
@@ -983,7 +1301,7 @@ namespace cAlgo
                     // Expand downward
                     for (int k = dIdx; k < nextDi; k++)
                     {
-                        sumVA += VP_VolumesRank[downKeys[k]];
+                        sumVA += vols[downKeys[k]];
                         priceVAL = downKeys[k];
                     }
                     dIdx = nextDi;
@@ -998,9 +1316,9 @@ namespace cAlgo
 
         public void LoadMoreHistory_IfNeeded()
         {
-            DateTime todayStartUtc = GetTodayStartUtc();
+            DateTime loadTarget = GetSessionStartUtc(Lookback);
 
-            if (Source_Bars.OpenTimes.FirstOrDefault() > todayStartUtc)
+            if (Source_Bars.OpenTimes.FirstOrDefault() > loadTarget)
             {
                 _startAsyncLoading = false;
                 _isLoadingComplete = false;
@@ -1023,12 +1341,12 @@ namespace cAlgo
 
             if (!_isLoadingComplete)
             {
-                DateTime todayStartUtc = GetTodayStartUtc();
+                DateTime loadTarget = GetSessionStartUtc(Lookback);
 
                 Source_Bars.LoadMoreHistoryAsync(args =>
                 {
                     DateTime firstDate = args.Bars.FirstOrDefault().OpenTime;
-                    if (firstDate != default && firstDate <= todayStartUtc)
+                    if (firstDate != default && firstDate <= loadTarget)
                     {
                         if (_asyncBarsPopup.State != PopupNotificationState.Success)
                             _asyncBarsPopup.Complete(PopupNotificationState.Success);
@@ -1040,11 +1358,16 @@ namespace cAlgo
             }
             else
             {
-                // Reload complete - recalculate
+                // Reload complete - recalculate current day
                 _startIdx_Source = 0;
                 _lastIdx_Source = 0;
                 _isUpdateVP = true;
                 _isAsyncLoading = false;
+
+                // Recompute past days with newly loaded data
+                foreach (var d in _pastDays)
+                    d.IsComputed = false;
+
                 Timer.Stop();
             }
         }
