@@ -151,11 +151,14 @@ effectiveWidth = min(DisplayWidthBars, visibleBars × MaxWidthPercent / 100)
 
 ## Changelog
 
+### v1.2.1 (2026-02-27)
+- Past day Volume Zones extend to the current bar (like today)
+- Past days redrawn only on new bar open or zoom/scroll change (performance)
+
 ### v1.2 (2026-02-27)
 - Added Lookback parameter: display volume profile for up to 10 previous days
 - Past day histograms anchored to the session's first bar (fixed position)
 - Past day POC and VA lines bounded to their own session
-- Past day Volume Zones extend to the current bar (like today)
 
 ### v1.1 (2026-02-26)
 - Added Volume Zones: threshold-based high-volume areas with row extension and automatic merge

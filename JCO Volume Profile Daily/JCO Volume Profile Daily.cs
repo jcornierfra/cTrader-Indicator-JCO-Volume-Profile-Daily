@@ -1,7 +1,7 @@
 // =====================================================
 // JCO Volume Profile Daily
 // =====================================================
-// Version: 1.2
+// Version: 1.2.1
 // Date: 2026-02-27
 // GitHub: https://github.com/jcornierfra/cTrader-Indicator-JCO-Volume-Profile-Daily
 //
@@ -16,11 +16,14 @@
 // Volume calculation from FXcoder's VP 10.1 (MIT).
 //
 // Changelog:
+// v1.2.1 (2026-02-27)
+//   - Past day Volume Zones extend to the current bar (like today)
+//   - Past days redrawn only on new bar open or zoom/scroll change
+//
 // v1.2 (2026-02-27)
 //   - Added Lookback parameter: display volume profile for N previous days
 //   - Past day histograms anchored to session first bar (fixed)
 //   - Past day POC/VA bounded to their own session
-//   - Past day Volume Zones extend to the current bar (like today)
 //
 // v1.1 (2026-02-26)
 //   - Added Volume Zones: threshold-based high-volume areas
@@ -265,6 +268,9 @@ namespace cAlgo
         // Past days
         private List<SessionVPData> _pastDays = new();
         private DateTime _lastTodayStart = default;
+        private int _pastDaysLastBarCount = 0;
+        private int _pastDaysLastFirstVisible = -1;
+        private int _pastDaysLastLastVisible = -1;
 
         // Async loading
         private bool _startAsyncLoading = false;
@@ -365,11 +371,29 @@ namespace cAlgo
                             });
                     }
 
+                    // Redraw only when a new bar opened or the visible range changed (zoom/scroll)
+                    int firstVis = Chart.FirstVisibleBarIndex;
+                    int lastVis  = Chart.LastVisibleBarIndex;
+                    bool needRedraw = Bars.Count      != _pastDaysLastBarCount
+                                   || firstVis        != _pastDaysLastFirstVisible
+                                   || lastVis         != _pastDaysLastLastVisible;
+
                     foreach (var d in _pastDays)
                     {
                         if (!d.IsComputed)
+                        {
                             ComputePastDay(d);
-                        DrawPastDay(d);
+                            needRedraw = true;
+                        }
+                        if (needRedraw)
+                            DrawPastDay(d);
+                    }
+
+                    if (needRedraw)
+                    {
+                        _pastDaysLastBarCount      = Bars.Count;
+                        _pastDaysLastFirstVisible  = firstVis;
+                        _pastDaysLastLastVisible   = lastVis;
                     }
                 }
             }
